@@ -17,8 +17,6 @@ import android.location.GnssMeasurementsEvent
 import android.location.GnssStatus
 import android.location.LocationManager
 import android.os.Build
-import android.location.GnssNavigationMessage
-import android.os.SystemClock
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -43,47 +41,10 @@ class GnssMonitorService : Service() {
     }
 
     private val main = Handler(Looper.getMainLooper())
+    private val detector = AnomalyDetector()
     private var registered = false
     private var lastNotifUpdate = 0L
-    private var gainAt = -10000L
-    private var gains: Map<Channel, Double> = emptyMap()
-    private var statusAt = -10000L
-    private var lastObservation = -1L
-    private var inputSource = ""
-    private val guardsBySource = mapOf("status" to AnomalyDetector(), "raw" to AnomalyDetector())
-    private var incidentOpen = false
-    private var incidentSource = ""
-    private var navRegistered = false
     private var nextAlertId = 100
-    private val watchdog = object : Runnable {
-        override fun run() {
-            val now = SystemClock.elapsedRealtime()
-            if (lastObservation < 0 || now - lastObservation > 5000)
-                emit(mapOf("type" to "guard", "summary" to "Waiting for current GNSS observations"))
-            main.postDelayed(this, 3000)
-        }
-    }
-
-    // Accept Galileo I/NAV pages for consumers. Reception alone never produces
-    // an authentication verdict. Unsupported navigation callbacks are optional.
-    private val locationListener = object : android.location.LocationListener {
-        override fun onLocationChanged(location: android.location.Location) = Unit
-        override fun onProviderEnabled(provider: String) = Unit
-        override fun onProviderDisabled(provider: String) = Unit
-        @Deprecated("Legacy location callback")
-        override fun onStatusChanged(provider: String?, status: Int, extras: android.os.Bundle?) = Unit
-    }
-    private val navCallback = object : GnssNavigationMessage.Callback() {
-        override fun onGnssNavigationMessageReceived(page: GnssNavigationMessage) {
-            if (page.type != GnssNavigationMessage.TYPE_GAL_I ||
-                page.status != GnssNavigationMessage.STATUS_PARITY_PASSED ||
-                page.data.size != 29) return
-            emit(mapOf("type" to "inav", "svid" to page.svid, "messageId" to page.messageId,
-                "submessageId" to page.submessageId, "elapsedNanos" to SystemClock.elapsedRealtimeNanos(),
-                "data" to page.data))
-        }
-    }
-
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -133,12 +94,6 @@ class GnssMonitorService : Service() {
         val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
         lm.registerGnssMeasurementsCallback(measurementsCallback, main)
         lm.registerGnssStatusCallback(statusCallback, main)
-        navRegistered = try {
-            lm.registerGnssNavigationMessageCallback(navCallback, main)
-        } catch (_: UnsupportedOperationException) { false }
-        if (lm.getProvider(LocationManager.GPS_PROVIDER) != null)
-            lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, locationListener, main.looper)
-        main.post(watchdog)
         registered = true
     }
 
@@ -147,9 +102,6 @@ class GnssMonitorService : Service() {
         val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
         lm.unregisterGnssMeasurementsCallback(measurementsCallback)
         lm.unregisterGnssStatusCallback(statusCallback)
-        if (navRegistered) lm.unregisterGnssNavigationMessageCallback(navCallback)
-        lm.removeUpdates(locationListener)
-        main.removeCallbacks(watchdog)
         registered = false
     }
 
@@ -167,20 +119,9 @@ class GnssMonitorService : Service() {
                 it.constellationType == GnssStatus.CONSTELLATION_GALILEO && it.cn0DbHz > 0
             }
             val cn0 = galileo.map { it.cn0DbHz }
-            val elapsed = SystemClock.elapsedRealtime()
-            gains = if (Build.VERSION.SDK_INT >= 33) event.gnssAutomaticGainControls
-                .filter { it.carrierFrequencyHz > 0 && it.levelDb.isFinite() }
-                .associate { Channel.from(it.constellationType, it.carrierFrequencyHz.toDouble()) to it.levelDb }
-            else emptyMap()
-            gainAt = elapsed
-            if (elapsed - statusAt > 3500) {
-                val sky: Sky = mutableMapOf()
-                for (m in event.measurements) {
-                    val hz = if (Build.VERSION.SDK_INT >= 26 && m.hasCarrierFrequencyHz())
-                        m.carrierFrequencyHz.toDouble() else null
-                    sky.observe(Channel.from(m.constellationType, hz), m.svid, m.cn0DbHz)
-                }
-                assess("raw", elapsed, sky)
+            val agc = galileo.mapNotNull {
+                if (Build.VERSION.SDK_INT >= 26 && it.hasAutomaticGainControlLevelDb())
+                    it.automaticGainControlLevelDb else null
             }
 
             emit(
@@ -190,6 +131,19 @@ class GnssMonitorService : Service() {
                     "measurements" to galileo.map { measurementToMap(it) },
                 )
             )
+
+            for (alert in detector.process(cn0, agc)) {
+                notifyAlert(alert)
+                emit(
+                    mapOf(
+                        "type" to "alert",
+                        "alertType" to alert.type,
+                        "title" to alert.title,
+                        "message" to alert.message,
+                        "timeMs" to System.currentTimeMillis(),
+                    )
+                )
+            }
 
             val now = System.currentTimeMillis()
             if (now - lastNotifUpdate > 5_000) {
@@ -209,13 +163,8 @@ class GnssMonitorService : Service() {
 
     private val statusCallback = object : GnssStatus.Callback() {
         override fun onSatelliteStatusChanged(status: GnssStatus) {
-            val sky: Sky = mutableMapOf()
             val sats = mutableListOf<Map<String, Any?>>()
             for (i in 0 until status.satelliteCount) {
-                val hz = if (Build.VERSION.SDK_INT >= 26 && status.hasCarrierFrequencyHz(i))
-                    status.getCarrierFrequencyHz(i).toDouble() else null
-                sky.observe(Channel.from(status.getConstellationType(i), hz),
-                    status.getSvid(i), status.getCn0DbHz(i).toDouble())
                 if (status.getConstellationType(i) != GnssStatus.CONSTELLATION_GALILEO) continue
                 sats.add(
                     mapOf(
@@ -230,41 +179,8 @@ class GnssMonitorService : Service() {
                     )
                 )
             }
-            statusAt = SystemClock.elapsedRealtime()
-            assess("status", statusAt, sky)
             emit(mapOf("type" to "status", "satellites" to sats))
         }
-    }
-
-    private fun assess(source: String, now: Long, sky: Sky) {
-        val switched = inputSource != source
-        inputSource = source
-        val guard = guardsBySource.getValue(source)
-        lastObservation = now
-        val results = guard.process(now, sky, if (now - gainAt <= 2000) gains else emptyMap())
-        val newEvents = results.filterValues { it.notifyUser }
-        val open = results.any { (_, result) -> result.incidentActive }
-        val summary = when {
-            open -> results.filterValues { it.incidentActive }.entries.joinToString { "${it.key.label}: ${it.value.state}" }
-            results.any { it.value.state == "Reception degraded" } -> "Reception degraded"
-            sky.isEmpty() -> "No usable satellite signals"
-            results.any { it.value.state == "Receiver gain changed" } -> "Receiver gain changed"
-            else -> "Monitoring satellite reception"
-        }
-        emit(mapOf("type" to "guard", "summary" to summary))
-        if (newEvents.isNotEmpty() && !incidentOpen) {
-            incidentSource = source
-            val message = newEvents.entries.joinToString { (band, r) ->
-                "${band.label}: gain fell and ${r.affected} of ${r.total} previous satellites weakened or disappeared."
-            }
-            val title = "Suspected RF interference"
-            notifyAlert(title, message)
-            emit(mapOf("type" to "alert", "alertType" to "interference", "title" to title,
-                "message" to message, "timeMs" to System.currentTimeMillis()))
-        }
-        if (open) incidentOpen = true
-        else if (!switched && sky.isNotEmpty() && results.values.any { it.state == "Monitoring" }
-            && source == incidentSource) incidentOpen = false
     }
 
     private fun measurementToMap(m: GnssMeasurement): Map<String, Any?> = mapOf(
@@ -311,12 +227,12 @@ class GnssMonitorService : Service() {
             .setContentIntent(openAppIntent())
             .build()
 
-    private fun notifyAlert(title: String, message: String) {
+    private fun notifyAlert(a: Alert) {
         val n = NotificationCompat.Builder(this, CH_ALERT)
             .setSmallIcon(android.R.drawable.stat_sys_warning)
-            .setContentTitle(title)
-            .setContentText(message)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(message))
+            .setContentTitle(a.title)
+            .setContentText(a.message)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(a.message))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_ALARM)
             .setAutoCancel(true)

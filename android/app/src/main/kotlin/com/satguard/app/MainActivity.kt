@@ -18,6 +18,8 @@ class MainActivity : FlutterActivity() {
             object : EventChannel.StreamHandler {
                 override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
                     GnssMonitorService.sink = events
+                    // The USB receiver may have connected long before the UI attached.
+                    GnssMonitorService.usbInfo?.let { events?.success(it) }
                 }
 
                 override fun onCancel(arguments: Any?) {
