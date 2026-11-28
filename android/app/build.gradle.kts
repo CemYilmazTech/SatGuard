@@ -44,6 +44,10 @@ kotlin {
     }
 }
 
+dependencies {
+    implementation("com.github.mik3y:usb-serial-for-android:3.8.0")
+}
+
 flutter {
     source = "../.."
 }

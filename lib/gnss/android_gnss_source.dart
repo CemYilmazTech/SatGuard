@@ -59,6 +59,7 @@ class ReceiverGnssSource implements GnssSource {
   final Map<String, Map<dynamic, dynamic>> _status = {};
   final _clock = Stopwatch()..start();
   int? _lastRawMs;
+  int _statusMs = -10000;
 
   @override
   Stream<GalileoSnapshot> get snapshots => _controller.stream;
@@ -85,6 +86,7 @@ class ReceiverGnssSource implements GnssSource {
       case 'inav':
         _inav.add(Map<String, dynamic>.from(e));
       case 'status':
+        _statusMs = _clock.elapsedMilliseconds;
         _status.clear();
         for (final s in (e['satellites'] as List)) {
           final m = s as Map<dynamic, dynamic>;
@@ -115,7 +117,7 @@ class ReceiverGnssSource implements GnssSource {
     for (final item in (e['measurements'] as List)) {
       final m = item as Map<dynamic, dynamic>;
       final band = GalileoBand.fromFrequency((m['carrierFrequencyHz'] as num?)?.toDouble());
-      final st = _status['${m['svid']}-${band.label}'];
+      final st = _clock.elapsedMilliseconds - _statusMs > 3500 ? null : _status['${m['svid']}-${band.label}'];
       obs.add(GalileoObservation(
         svid: m['svid'] as int,
         band: band,
@@ -177,6 +179,13 @@ class AndroidGnssSource implements GnssSource {
 
   Future<void> stopProtection() => _control.invokeMethod<void>('stop');
 
+  /// Replays a detector case inside the running service (real alerts and notifications).
+  /// Throws a PlatformException with code 'not_running' when monitoring is off.
+  Future<void> startSimulation(String id) =>
+      _control.invokeMethod<void>('simulate', {'id': id});
+
+  Future<void> stopSimulation() => _control.invokeMethod<void>('stopSimulation');
+
   // ---------- UI listening (does NOT start or stop protection) ----------
 
   /// Start receiving events from the service. Safe to call when the service is off.
@@ -195,8 +204,14 @@ class AndroidGnssSource implements GnssSource {
     }
   }
 
+  final dashboard = StreamController<Map<String, dynamic>>.broadcast();
+  Future<void> locationSettings() => _control.invokeMethod<void>('locationSettings');
+
   void _onEvent(dynamic raw) {
     final e = raw as Map<dynamic, dynamic>;
+    if (const {'session','fix','integrity','guard','trend','alert','simulation'}.contains(e['type'])) {
+      dashboard.add(Map<String, dynamic>.from(e));
+    }
     final id = (e['receiver'] as String?) ?? 'phone';
     switch (e['type']) {
       case 'supportStatus':

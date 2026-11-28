@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'package:flutter/services.dart';
+import 'monitor_dashboard.dart';
 import 'dart:ui' show FontFeature;
 
 import 'package:flutter/material.dart';
@@ -7,6 +9,8 @@ import 'package:permission_handler/permission_handler.dart';
 import 'gnss/android_gnss_source.dart';
 import 'gnss/gnss_source.dart';
 import 'satguard_design_system.dart';
+import 'detector_demo.dart';
+import 'report_sharing.dart';
 
 void main() => runApp(const SatGuardApp());
 
@@ -24,6 +28,70 @@ class SatGuardApp extends StatelessWidget {
   }
 }
 
+const _waiting = 'Waiting for current GNSS observations';
+
+/// Everything the screen shows for one receiver ('phone' or 'usb').
+class _RxView {
+  int lastSnap = -10000;
+  bool gain = false;
+  final samples = <Map<String,dynamic>>[];
+  final markers = <int>[];
+  GalileoSnapshot? snap;
+  String guard = _waiting;
+  ReceiverInfo? info;
+
+  void recordSnapshot(GalileoSnapshot snapshot, int now) {
+    snap = snapshot;
+    lastSnap = now;
+    final byBand = <String, List<double>>{};
+    final bySignal = <String, double>{};
+    final ids = <int>{};
+    final used = <int>{};
+    var hasFixStatus = false;
+    for (final o in snapshot.observations) {
+      ids.add(o.svid);
+      if (o.usedInFix != null) hasFixStatus = true;
+      if (o.usedInFix == true) used.add(o.svid);
+      final cn0 = o.cn0DbHz;
+      if (cn0 == null || !cn0.isFinite || cn0 <= 0) continue;
+      final band = (o.band.freqHz / 1e6).round().toString();
+      byBand.putIfAbsent(band, () => []).add(cn0);
+      bySignal[o.key] = cn0;
+    }
+    final levels = <String, double>{};
+    for (final entry in byBand.entries) {
+      final values = entry.value..sort();
+      levels[entry.key] = (values[(values.length - 1) ~/ 2] + values[values.length ~/ 2]) / 2;
+    }
+    addSample({'at': now, 'levels': levels, 'tracked': ids.length,
+      'used': hasFixStatus ? used.length : null, 'signals': bySignal}, now);
+  }
+
+  void addSample(Map<String, dynamic> sample, int now) {
+    final at = sample['at'] as int;
+    if (at < now - 300000) return;
+    final bucket = at ~/ 1000;
+    final index = samples.indexWhere((row) => (row['at'] as int) ~/ 1000 == bucket);
+    if (index >= 0) {
+      if (!sample.containsKey('signals') && samples[index].containsKey('signals')) return;
+      samples[index] = sample;
+    } else {
+      samples.add(sample);
+      if (samples.length > 1 && at < (samples[samples.length - 2]['at'] as int)) {
+        samples.sort((a, b) => (a['at'] as int).compareTo(b['at'] as int));
+      }
+    }
+    samples.removeWhere((row) => (row['at'] as int) < now - 300000);
+  }
+
+  void reset() {
+    lastSnap = -10000; gain = false; samples.clear(); markers.clear();
+    snap = null;
+    guard = _waiting;
+    info = null;
+  }
+}
+
 class HomePage extends StatefulWidget {
   const HomePage({super.key});
 
@@ -34,39 +102,140 @@ class HomePage extends StatefulWidget {
 class _HomePageState extends State<HomePage> {
   // The UI depends on GnssSource, not on a specific transport implementation.
   final AndroidGnssSource _source = AndroidGnssSource();
-  StreamSubscription<GalileoSnapshot>? _sub;
-  StreamSubscription<int>? _supportSub;
-  StreamSubscription<GnssAlert>? _alertSub;
-
-  StreamSubscription<String>? _guardSub;
-  String _guardSummary = 'Waiting for current GNSS observations';
-  GalileoSnapshot? _snap;
+  final List<StreamSubscription<dynamic>> _subs = [];
+  final Map<String, _RxView> _rx = {'phone': _RxView(), 'usb': _RxView()};
+  String _selected = 'phone'; // which receiver's telemetry is shown
   int? _support;
   bool _protected = false;
   bool _busy = false;
   bool _notificationsDenied = false;
   String? _error;
-  final List<GnssAlert> _alerts = [];
+  String? _action;
+  Timer? _tick;
+  final _elapsed = Stopwatch()..start();
+  int _anchor = 0;
+  int get _now => _anchor + _elapsed.elapsedMilliseconds;
+  Map<String,dynamic>? _fix;
+  Map<String,dynamic> _integrity = {};
+  Map<String,dynamic>? _sim; // latest 'simulation' event from the service
+  final _scroll = ScrollController();
+
+  void _event(Map<String,dynamic> e) {
+    if (!mounted) return;
+    setState(() {
+      final view = _rx[e['receiver'] ?? 'phone']!;
+      switch(e['type']) {
+        case 'session':
+          _anchor = e['now'] as int;
+          _elapsed.reset();
+          for (final rx in _rx.values) { rx.reset(); }
+          for (final history in _alerts.values) { history.clear(); }
+          _fix = null;
+          _integrity = {};
+          _sim = null;
+        case 'guard': view.gain = e['rf'] == true;
+        case 'fix': _fix = e;
+        case 'integrity': _integrity = e;
+        case 'trend':
+          if (_now - view.lastSnap > 3500) view.addSample(e, _now);
+        case 'simulation':
+          final wasRunning = _sim?['state'] == 'running';
+          _sim = e['state'] == 'stopped' ? null : e;
+          // The simulated readings are dropped; the live view starts again from scratch.
+          if (e['state'] != 'running' && wasRunning) {
+            view.reset();
+            _fix = null;
+            _integrity = {};
+          }
+        case 'alert':
+          if(e['at'] is int) view.markers.add(e['at'] as int);
+          if(view.markers.length > 64) view.markers.removeAt(0);
+      }
+    });
+  }
+  String _check(String key) {
+    final status = _integrity[key];
+    if (key == 'position') {
+      if (status == 'Disagreement') return 'Position warning · satellite and network estimates differ by ${(_integrity["meters"] as num).round()} m. Cross-check a landmark or another navigation source.';
+      if (status == 'Consistent') return 'Position · satellite and network estimates are consistent.';
+      if (status == 'Checking') return 'Position · comparing fresh satellite and network fixes.';
+      return 'Position check waiting for accurate satellite and network fixes. It may be unavailable indoors or offline.';
+    }
+    if (status == 'Disagreement') return 'Time warning · satellite and network time differ by ${(_integrity["seconds"] as num).abs().toStringAsFixed(1)} s. Cross-check a trusted clock.';
+    if (status == 'Consistent') return 'Time · satellite and network time are consistent.';
+    if (status == 'Checking') return 'Time · comparing satellite and network clocks.';
+    return 'Time check waiting for usable receiver timing and a recent online time reference.';
+  }
+  Future<void> _settings(bool location) async {
+    try {
+      if(location) { await _source.locationSettings(); }
+      else { await openAppSettings(); }
+    } catch (_) {
+      if(mounted) setState(() => _error = 'Open Android Settings, then Location or Apps → SatGuard → Permissions.');
+    }
+  }
+  final _alerts = <String, List<GnssAlert>>{'phone': [], 'usb': []};
+  late final Future<Map<String, bool>> _selfTest;
+
+  Future<Map<String, bool>> _runSelfTest() async {
+    final results = await const MethodChannel('satguard/self_test')
+        .invokeMapMethod<String, bool>('run')
+        .timeout(const Duration(seconds: 15));
+    if (results == null || results.isEmpty) {
+      throw StateError('Missing self-test results');
+    }
+    return results;
+  }
+
 
   @override
   void initState() {
     super.initState();
-    _init();
+    _selfTest = _runSelfTest();
+    _tick = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted && _protected) setState(() {});
+    });
+    _init().catchError((Object error) {
+      if (mounted) setState(() => _error = 'Android monitoring could not connect. Close SatGuard, reopen it, and try again.');
+    });
+
   }
 
   Future<void> _init() async {
-    _guardSub = _source.guardStatus.listen((summary) {
-      if (mounted && summary != _guardSummary) setState(() => _guardSummary = summary);
-    });
-    _sub = _source.snapshots.listen((s) {
-      if (mounted) setState(() => _snap = s);
-    });
-    _supportSub = _source.supportStatus.stream.listen((s) {
+    _subs.add(_source.dashboard.stream.listen(_event));
+    // One set of subscriptions per receiver, so signals never mix between phone and USB.
+    for (final id in const ['phone', 'usb']) {
+      final r = _source.receiver(id);
+      _subs.add(r.guardStatus.listen((summary) {
+        if (mounted && summary != _rx[id]!.guard) setState(() => _rx[id]!.guard = summary);
+      }));
+      _subs.add(r.snapshots.listen((s) {
+        if (mounted) setState(() => _rx[id]!.recordSnapshot(s, _now));
+      }));
+    }
+    _subs.add(_source.receiverInfo.listen((i) {
+      if (!mounted) return;
+      setState(() {
+        final v = _rx.putIfAbsent(i.id, _RxView.new);
+        if (i.connected && v.info?.connected != true) v.reset();
+        v.info = i;
+        if (!i.connected && i.id != 'phone') {
+          v.snap = null;
+          v.guard = _waiting;
+        }
+      });
+    }));
+    _subs.add(_source.supportStatus.stream.listen((s) {
       if (mounted) setState(() => _support = s);
-    });
-    _alertSub = _source.alerts.listen((a) {
-      if (mounted) setState(() => _alerts.insert(0, a));
-    });
+    }));
+    _subs.add(_source.alerts.listen((a) {
+      final history = _alerts[a.receiver];
+      if (!mounted || history == null) return;
+      setState(() {
+        history.insert(0, a);
+        if (history.length > 64) history.removeLast();
+      });
+    }));
     await _source.start(); // Attaches listeners; does not start protection.
 
     // The protection service may already be running when the UI opens.
@@ -83,7 +252,7 @@ class _HomePageState extends State<HomePage> {
     if (_busy) return;
     setState(() {
       _busy = true;
-      _error = null;
+      _error = null; _action = null;
     });
 
     try {
@@ -92,9 +261,13 @@ class _HomePageState extends State<HomePage> {
         if (!mounted) return;
         setState(() {
           _protected = false;
-          _snap = null;
-          _guardSummary = 'Waiting for current GNSS observations';
+          for (final v in _rx.values) {
+            v.reset();
+          }
           _support = null;
+          _sim = null;
+          _fix = null;
+          _integrity = {};
         });
         return;
       }
@@ -102,8 +275,10 @@ class _HomePageState extends State<HomePage> {
       final loc = await Permission.locationWhenInUse.request();
       if (!loc.isGranted) {
         if (mounted) {
-          setState(() => _error =
-          'Location permission is required for raw GNSS measurements.');
+          setState(() {
+            _error = 'Precise location is required to read satellite signals. In app settings, allow location while using SatGuard and enable precise location.';
+            _action = 'app';
+          });
         }
         return;
       }
@@ -121,10 +296,17 @@ class _HomePageState extends State<HomePage> {
         _protected = running;
         _error = running
             ? null
-            : 'Protection could not start. Check permissions and try again.';
+            : 'Protection could not start. Turn on device location, allow precise location for SatGuard, then retry.';
       });
-    } catch (e) {
-      if (mounted) setState(() => _error = 'Unable to change protection state: $e');
+    } on PlatformException catch (e) {
+      if (mounted) setState(() {
+        _action = e.code == 'location_off' ? 'location' : 'app';
+        _error = e.code == 'location_off' ? 'Device location is off. Turn it on, return here and tap Start monitoring.'
+            : e.code == 'precision' ? 'SatGuard needs precise location. Allow it in app settings, then retry.'
+            : 'Android could not change monitoring. Check location permissions and retry.';
+      });
+    } catch (_) {
+      if (mounted) setState(() => _error = 'Monitoring could not connect. Restart SatGuard and try again.');
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -132,12 +314,74 @@ class _HomePageState extends State<HomePage> {
 
   @override
   void dispose() {
-    _guardSub?.cancel();
-    _sub?.cancel();
-    _supportSub?.cancel();
-    _alertSub?.cancel();
+    _tick?.cancel();
+    _scroll.dispose();
+    for (final sub in _subs) {
+      sub.cancel();
+    }
     _source.stop(); // Detaches the UI; protection itself keeps running.
     super.dispose();
+  }
+
+  Future<void> _simulate(String id) async {
+    setState(() { _selected = 'phone'; _error = null; _action = null; });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_scroll.hasClients) {
+        _scroll.animateTo(0, duration: const Duration(milliseconds: 300), curve: Curves.easeOut);
+      }
+    });
+    try {
+      await _source.startSimulation(id);
+    } on PlatformException catch (e) {
+      if (mounted) setState(() => _error = e.code == 'not_running'
+          ? 'Start monitoring before running a simulation.'
+          : 'The simulation could not start. Reinstall the Android update and try again.');
+    }
+  }
+
+  Future<void> _stopSimulation() async {
+    try { await _source.stopSimulation(); } catch (_) {}
+  }
+
+  /// Top-of-dashboard banner: progress while running, result afterwards.
+  List<Widget> _simBanner() {
+    final s = _sim;
+    if (s == null) return const [];
+    if (s['state'] == 'running') {
+      final elapsed = _now - (s['startedAt'] as int);
+      final t = elapsed < 0 ? 0 : elapsed;
+      final change = s['changeAtMs'] as int;
+      final phase = t < change
+          ? 'Baseline · change in ${((change - t) / 1000).ceil()} s'
+          : 'Change applied · +${(t - change) ~/ 1000} s';
+      return [
+        SatNoticeBanner(
+          title: 'SIMULATION · ${s['title']} · $phase',
+          message: '${s['signal']}\nExpected: ${s['expected']}\n'
+              'Live phone readings are paused. Alerts and notifications use the real path and are labelled (Simulation).',
+          type: SatNoticeType.warning,
+        ),
+        Align(
+          alignment: Alignment.centerRight,
+          child: TextButton.icon(
+              onPressed: _stopSimulation, icon: const Icon(Icons.stop), label: const Text('Stop simulation')),
+        ),
+        const SizedBox(height: 8),
+      ];
+    }
+    final passed = s['passed'] == true;
+    return [
+      SatNoticeBanner(
+        title: passed ? 'Simulation finished · matches expected' : 'Simulation finished · differs from expected',
+        message: '${s['title']}\nExpected: ${s['expected']}\nObserved: ${s['observed']}',
+        type: passed ? SatNoticeType.success : SatNoticeType.error,
+      ),
+      Align(
+        alignment: Alignment.centerRight,
+        child: TextButton(onPressed: () => setState(() => _sim = null), child: const Text('Dismiss')),
+      ),
+      const SizedBox(height: 8),
+    ];
   }
 
   String? get _supportMessage => switch (_support) {
@@ -147,9 +391,42 @@ class _HomePageState extends State<HomePage> {
     _ => null,
   };
 
+  String _detail(String id) {
+    final v = _rx[id]!;
+    if (id == 'usb') {
+      final i = v.info;
+      if (i == null || i.state == 'disconnected') return 'Not connected';
+      if (i.state == 'permissionDenied') return 'Permission needed';
+      if (i.state == 'portUnavailable') return 'Port unavailable';
+      if (i.state == 'searching') return 'Detecting receiver...';
+    }
+    if (_now - v.lastSnap > 5000) return 'Waiting for signals';
+    return '${v.snap?.tracked ?? 0} signals';
+  }
+
+  String get _selectedName => _selected == 'usb' ? 'USB' : 'Phone';
+
+  /// What to say while the selected receiver has no data yet.
+  String get _waitingText {
+    if (_selected == 'usb') {
+      final i = _rx['usb']!.info;
+      if (i == null || i.state == 'disconnected') {
+        return 'No USB receiver connected. Plug in the GNSS receiver and allow USB access.';
+      }
+      if (i.state == 'permissionDenied') return 'USB access was denied. Reconnect the receiver and allow SatGuard to use it.';
+      if (i.state == 'portUnavailable') return 'Android could not open the USB port. Close other serial apps and reconnect the receiver.';
+      if (i.state == 'searching') return 'Looking for satellite messages. Check that the receiver outputs NMEA over a data-capable USB cable.';
+      return 'Waiting for satellite data from the USB receiver...';
+    }
+    return 'Acquiring Galileo measurements. Waiting for satellite data...';
+  }
+
   @override
   Widget build(BuildContext context) {
-    final snap = _snap;
+    final view = _rx[_selected]!;
+    final snap = _now - view.lastSnap <= 5000 ? view.snap : null;
+    final usbInfo = _rx['usb']!.info;
+    final receiverAlerts = _alerts[_selected]!;
 
     return Scaffold(
       appBar: AppBar(
@@ -194,27 +471,58 @@ class _HomePageState extends State<HomePage> {
           ),
         ],
       ),
+      bottomNavigationBar: NavigationBar(
+        selectedIndex: _selected == 'phone' ? 0 : 1,
+        onDestinationSelected: (index) => setState(() {
+          _selected = index == 0 ? 'phone' : 'usb';
+        }),
+        destinations: const [
+          NavigationDestination(icon: Icon(Icons.smartphone), label: 'Phone'),
+          NavigationDestination(icon: Icon(Icons.usb), label: 'USB receiver'),
+        ],
+      ),
       body: SatPageBackground(
         child: SafeArea(
           top: false,
           child: ListView(
+            key: PageStorageKey(_selected),
+            controller: _scroll,
             padding: const EdgeInsets.fromLTRB(16, 18, 16, 32),
             children: [
-              const SatSectionHeader(
-                eyebrow: 'SECURITY OPERATIONS',
-                title: 'System overview',
-                subtitle: 'Galileo signal integrity and protection status',
+              if (_selected == 'phone') ..._simBanner(),
+              SatSectionHeader(
+                eyebrow: 'RECEIVER',
+                title: _selected == 'phone' ? 'Phone GNSS' : 'USB receiver',
               ),
-              const SizedBox(height: 18),
-              _ProtectionCard(
-                on: _protected,
+              const SizedBox(height: 6),
+              Text(_protected ? _detail(_selected) : 'Monitoring is off', style: SatText.body),
+              _MonitoringShield(
+                active: _protected,
                 busy: _busy,
                 onPressed: _toggle,
               ),
+              const ReportSharing(),
+              if (!_protected) const Padding(padding:EdgeInsets.only(top:12),child:Text(
+                  'Start monitoring to check the phone and any connected USB receiver. The phone map loads OpenStreetMap tiles for your location. The time check contacts Google.',style:SatText.muted)),
               if (_protected) ...[
-                const SizedBox(height: 12),
-                SatNoticeBanner(title: 'GNSS guard', message: _guardSummary,
+                const SizedBox(height: 18),
+                if (_selected == 'phone') PositionMap(fix:_fix, now:_now,status:view.guard),
+                if (_selected == 'usb') SatNoticeBanner(
+                    title: 'GNSS guard · $_selectedName',
+                    message: view.guard,
                     type: SatNoticeType.info),
+                if (_selected == 'usb' && usbInfo != null && usbInfo.connected) ...[
+                  const SizedBox(height: 12),
+                  SatNoticeBanner(
+                    title: 'USB receiver',
+                    message: '${usbInfo.label} · ${usbInfo.protocol ?? '?'} @ ${usbInfo.baud ?? '?'} baud · '
+                        'Detection level: ${usbInfo.detectionLevel ?? '-'}'
+                        '${usbInfo.detectionLevel == 'Reduced' ? '. No gain data from this receiver, so reception is monitored but interference alerts need the full data set.' : ''}',
+                    type: usbInfo.detectionLevel == 'Reduced'
+                        ? SatNoticeType.warning
+                        : SatNoticeType.success,
+                  ),
+                ],
               ],
               if (_error != null) ...[
                 const SizedBox(height: 12),
@@ -224,7 +532,9 @@ class _HomePageState extends State<HomePage> {
                   type: SatNoticeType.error,
                 ),
               ],
-              if (_supportMessage != null) ...[
+              if (_error != null && _action != null)
+                TextButton(onPressed:() => _settings(_action == 'location'), child:Text(_action == 'location' ? 'Open location settings' : 'Open app settings')),
+              if (_selected == 'phone' && _supportMessage != null) ...[
                 const SizedBox(height: 12),
                 SatNoticeBanner(
                   title: 'GNSS availability',
@@ -232,7 +542,7 @@ class _HomePageState extends State<HomePage> {
                   type: SatNoticeType.warning,
                 ),
               ],
-              if (_notificationsDenied) ...[
+              if (_protected && _notificationsDenied) ...[
                 const SizedBox(height: 12),
                 const SatNoticeBanner(
                   title: 'Notifications disabled',
@@ -241,20 +551,23 @@ class _HomePageState extends State<HomePage> {
                   type: SatNoticeType.warning,
                 ),
               ],
-              if (_protected && snap == null) ...[
+              if (_protected && _notificationsDenied) TextButton(onPressed:()=>_settings(false),child:const Text('Open notification settings in app info')),
+              if (_protected && _selected == 'phone' && _support == 3) TextButton(onPressed:()=>_settings(false),child:const Text('Open app settings')),
+              if (_protected && _selected == 'phone' && _support == 2) TextButton(onPressed:()=>_settings(true),child:const Text('Open location settings')),
+              if (_protected && snap == null && _selected == 'usb') ...[
                 const SizedBox(height: 14),
-                const SatPanel(
+                SatPanel(
                   child: Row(
                     children: [
-                      SizedBox(
+                      const SizedBox(
                         width: 20,
                         height: 20,
                         child: CircularProgressIndicator(strokeWidth: 2),
                       ),
-                      SizedBox(width: 14),
+                      const SizedBox(width: 14),
                       Expanded(
                         child: Text(
-                          'Acquiring Galileo measurements. Waiting for satellite data...',
+                          _waitingText,
                           style: SatText.body,
                         ),
                       ),
@@ -262,23 +575,35 @@ class _HomePageState extends State<HomePage> {
                   ),
                 ),
               ],
+              if (_protected) ...[
+                const SizedBox(height:12),
+                if (_selected == 'phone') SatPanel(child:Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
+                  const Text('Phone navigation checks',style:SatText.title),
+                  Text(view.gain ? 'Interference check · receiver gain available.' : 'Reception monitoring · waiting for usable receiver gain.',style:SatText.body),
+                  const SizedBox(height:8),Text(_check('position'),style:SatText.body),
+                  const SizedBox(height:8),Text(_check('time'),style:SatText.body),
+                ])),
+                if (_selected == 'usb') const Text('This NMEA driver reports satellites in view. Position and time checks use the phone receiver.',style:SatText.muted),
+                const SizedBox(height:12),
+                GalileoTrends(key:ValueKey(_selected),samples:view.samples,now:_now,alerts:view.markers),
+              ],
               if (_protected && snap != null) ...[
                 const SizedBox(height: 18),
                 _StatsCard(snap),
               ],
-              if (_alerts.isNotEmpty) ...[
+              if (receiverAlerts.isNotEmpty) ...[
                 const SizedBox(height: 22),
                 SatSectionHeader(
                   eyebrow: 'EVENT LOG',
                   title: 'Security alerts',
                   trailing: SatStatusBadge(
-                    label: '${_alerts.length} events',
+                    label: '${receiverAlerts.length} events',
                     status: SatStatus.warning,
                     showDot: false,
                   ),
                 ),
                 const SizedBox(height: 10),
-                for (final alert in _alerts) ...[
+                for (final alert in receiverAlerts) ...[
                   _AlertTile(alert),
                   const SizedBox(height: 8),
                 ],
@@ -286,7 +611,7 @@ class _HomePageState extends State<HomePage> {
               if (_protected && snap != null && snap.observations.isNotEmpty) ...[
                 const SizedBox(height: 22),
                 SatSectionHeader(
-                  eyebrow: 'LIVE TELEMETRY',
+                  eyebrow: 'LIVE TELEMETRY · ${_selectedName.toUpperCase()}',
                   title: 'Satellite observations',
                   trailing: SatStatusBadge(
                     label: '${snap.observations.length} signals',
@@ -295,18 +620,25 @@ class _HomePageState extends State<HomePage> {
                   ),
                 ),
                 const SizedBox(height: 10),
-                for (final observation in snap.observations) ...[
-                  _SatTile(observation),
-                  const SizedBox(height: 8),
-                ],
+                ExpansionTile(
+                    key: const PageStorageKey<String>('measurement-details'),
+                    title: const Text('Measurement details'),
+                    subtitle: const Text('Bands, strength, direction and receiver gain'),
+                    children: [
+                      const Padding(padding: EdgeInsets.all(12), child: Text('E identifies a Galileo satellite. E1 and E5a are radio bands. C/N₀ measures signal clarity. Elevation is angle above the horizon. Azimuth is compass direction. AGC measures receiver gain. Multipath indicates possible reflections. A dash means the receiver supplied no value.')),
+                      for (final observation in snap.observations) ...[
+                        _SatTile(observation),
+                        const SizedBox(height: 8),
+                      ]]),
               ],
               const SizedBox(height: 12),
-              const Center(
-                child: Text(
-                  'SATGUARD  •  GNSS INTEGRITY MONITORING',
-                  style: SatText.eyebrow,
-                  textAlign: TextAlign.center,
-                ),
+              _SelfTestSummary(results: _selfTest),
+              const SizedBox(height: 8),
+              DetectorSimulations(
+                enabled: _protected && _sim?['state'] != 'running',
+                monitoring: _protected,
+                activeId: _sim?['state'] == 'running' ? _sim!['id'] as String : null,
+                onRun: _simulate,
               ),
             ],
           ),
@@ -316,82 +648,103 @@ class _HomePageState extends State<HomePage> {
   }
 }
 
-class _ProtectionCard extends StatelessWidget {
-  const _ProtectionCard({
-    required this.on,
+class _SelfTestSummary extends StatelessWidget {
+  const _SelfTestSummary({required this.results});
+
+  final Future<Map<String, bool>> results;
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<Map<String, bool>>(
+      future: results,
+      builder: (context, snapshot) {
+        if (snapshot.hasError) {
+          return const ListTile(
+            leading: Icon(Icons.info_outline),
+            title: Text('Detector self-test unavailable'),
+            subtitle: Text('Close and reopen SatGuard. If this persists, check that the Android update was installed.'),
+          );
+        }
+        final cases = snapshot.data;
+        if (cases == null) {
+          return const ListTile(title: Text('Running detector self-test…'));
+        }
+        final passed = cases.values.where((ok) => ok).length;
+        return ExpansionTile(
+          key: const PageStorageKey<String>('detector-self-test'),
+          leading: Icon(passed == cases.length ? Icons.check_circle_outline : Icons.warning_amber),
+          title: Text('Detector self-test · $passed/${cases.length} passed'),
+          subtitle: const Text('Simulated readings'),
+          children: [
+            for (final entry in cases.entries)
+              ListTile(
+                dense: true,
+                title: Text(entry.key),
+                trailing: Text(entry.value ? 'Passed' : 'Failed'),
+              ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+class _MonitoringShield extends StatelessWidget {
+  const _MonitoringShield({
+    required this.active,
     required this.busy,
     required this.onPressed,
   });
 
-  final bool on;
+  final bool active;
   final bool busy;
   final VoidCallback onPressed;
 
   @override
   Widget build(BuildContext context) {
-    final accent = on ? SatColors.green : SatColors.blueBright;
+    final accent = active ? SatColors.green : SatColors.blueBright;
+    final label = busy
+        ? (active ? 'Stopping monitoring…' : 'Starting monitoring…')
+        : (active ? 'Stop monitoring' : 'Start monitoring');
 
-    return SatPanel(
-      gradient: true,
-      accent: on ? SatColors.green : null,
-      padding: const EdgeInsets.all(20),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Container(
-                width: 54,
-                height: 54,
-                decoration: BoxDecoration(
-                  color: accent.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(16),
-                  border: Border.all(color: accent.withValues(alpha: 0.38)),
-                ),
-                child: Icon(
-                  on ? Icons.shield : Icons.shield_outlined,
-                  color: accent,
-                  size: 30,
-                ),
+    return Center(
+      child: TextButton(
+        onPressed: busy ? null : onPressed,
+        style: TextButton.styleFrom(
+          foregroundColor: accent,
+          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 96,
+              height: 96,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                border: Border.all(color: accent, width: 2),
+                gradient: RadialGradient(colors: [
+                  Color.alphaBlend(accent.withValues(alpha: 0.25), SatColors.navy),
+                  SatColors.navy,
+                ]),
               ),
-              const Spacer(),
-              SatStatusBadge(
-                label: on ? 'Protection active' : 'System on standby',
-                status: on ? SatStatus.active : SatStatus.inactive,
+              child: busy
+                  ? SizedBox.square(
+                dimension: 36,
+                child: CircularProgressIndicator(color: accent, strokeWidth: 3),
+              )
+                  : Icon(
+                active ? Icons.verified_user : Icons.shield_outlined,
+                size: 46,
+                color: accent,
               ),
-            ],
-          ),
-          const SizedBox(height: 20),
-          Text(
-            on ? 'PROTECTION ACTIVE' : 'PROTECTION INACTIVE',
-            style: SatText.eyebrow.copyWith(color: accent, letterSpacing: 1.8),
-          ),
-          const SizedBox(height: 7),
-          Text(
-            on ? 'Your device is being monitored.' : 'GNSS monitoring is on standby.',
-            style: const TextStyle(
-              color: SatColors.silver,
-              fontSize: 20,
-              fontWeight: FontWeight.w800,
-              height: 1.2,
             ),
-          ),
-          const SizedBox(height: 7),
-          Text(
-            on
-                ? 'SatGuard is monitoring Galileo measurements in the background.'
-                : 'Enable protection to monitor satellite reception and RF interference.',
-            style: SatText.muted,
-          ),
-          const SizedBox(height: 20),
-          SatPrimaryButton(
-            label: on ? 'Disable protection' : 'Enable protection',
-            icon: on ? Icons.pause_circle_outline : Icons.shield,
-            onPressed: onPressed,
-            busy: busy,
-            style: on ? SatButtonStyle.danger : SatButtonStyle.primary,
-          ),
-        ],
+            const SizedBox(height: 8),
+            Text(label, textAlign: TextAlign.center),
+          ],
+        ),
       ),
     );
   }
@@ -443,7 +796,7 @@ class _StatsCard extends StatelessWidget {
                     width: width,
                     child: SatMetricCard(
                       label: 'Used in fix',
-                      value: '${s.usedInFix}',
+                      value: s.observations.any((o) => o.usedInFix != null) ? '${s.observations.where((o) => o.usedInFix == true).map((o) => o.svid).toSet().length}' : '—',
                       icon: Icons.gps_fixed,
                       accent: SatColors.cyan,
                     ),
@@ -603,7 +956,7 @@ class _SatTile extends StatelessWidget {
               _TelemetryValue('ELEVATION', '${observation.elevationDeg?.toStringAsFixed(0) ?? '-'}°'),
               _TelemetryValue('AZIMUTH', '${observation.azimuthDeg?.toStringAsFixed(0) ?? '-'}°'),
               _TelemetryValue('AGC', '${observation.agcDb?.toStringAsFixed(1) ?? '-'} dB'),
-              _TelemetryValue('MULTIPATH', '${observation.multipathIndicator ?? '-'}'),
+              _TelemetryValue('MULTIPATH', switch (observation.multipathIndicator) { 1 => 'Detected', 2 => 'Clear', _ => 'Unknown' }),
             ],
           ),
         ],

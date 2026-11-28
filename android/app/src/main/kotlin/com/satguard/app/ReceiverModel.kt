@@ -53,6 +53,8 @@ internal data class ReceiverInfo(
 
 /** Everything the service used to keep in globals, now per receiver. */
 internal class ReceiverState(val id: String, val label: String) {
+    var lastTrend = -1000L
+    var ownerLastSeen = -1L
     var active = false
     var gainAt = -10000L
     var gains: Map<Channel, Double> = emptyMap()
@@ -65,6 +67,8 @@ internal class ReceiverState(val id: String, val label: String) {
 
     /** Fresh start, e.g. when a USB receiver is (re)connected. */
     fun reset() {
+        lastTrend = -1000L
+        ownerLastSeen = -1L
         gainAt = -10000L
         gains = emptyMap()
         statusAt = -10000L

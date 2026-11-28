@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- USB-to-UART bridge chips (most ESP32 devkits and GNSS dongles) -->
+    <usb-device vendor-id="4292" />   <!-- 0x10C4 Silicon Labs CP210x -->
+    <usb-device vendor-id="6790" />   <!-- 0x1A86 WCH CH340 / CH341 / CH9102 -->
+    <usb-device vendor-id="1027" />   <!-- 0x0403 FTDI -->
+    <usb-device vendor-id="1659" />   <!-- 0x067B Prolific PL2303 -->
+
+    <!-- Boards with native USB (CDC serial) -->
+    <usb-device vendor-id="12346" />  <!-- 0x303A Espressif (ESP32-S2/S3/C3) -->
+    <usb-device vendor-id="9025" />   <!-- 0x2341 Arduino -->
+    <usb-device vendor-id="10755" />  <!-- 0x2A03 Arduino.org -->
+    <usb-device vendor-id="9114" />   <!-- 0x239A Adafruit -->
+    <usb-device vendor-id="6991" />   <!-- 0x1B4F SparkFun -->
+    <usb-device vendor-id="5824" />   <!-- 0x16C0 Teensy / V-USB -->
+    <usb-device vendor-id="1155" />   <!-- 0x0483 STMicroelectronics -->
+    <usb-device vendor-id="11914" />  <!-- 0x2E8A Raspberry Pi (Pico) -->
+    <usb-device vendor-id="1240" />   <!-- 0x04D8 Microchip -->
+    <usb-device vendor-id="8137" />   <!-- 0x1FC9 NXP -->
+    <usb-device vendor-id="4617" />   <!-- 0x1209 pid.codes (open-source hardware) -->
+
+    <!-- GNSS module makers with USB output -->
+    <usb-device vendor-id="5446" />   <!-- 0x1546 u-blox -->
+    <usb-device vendor-id="11388" />  <!-- 0x2C7C Quectel -->
+</resources>
