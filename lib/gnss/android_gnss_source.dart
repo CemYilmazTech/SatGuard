@@ -31,6 +31,7 @@ class ReceiverInfo {
     this.baud,
     this.capabilities = const [],
     this.detectionLevel,
+    this.summary = const {},
   });
 
   final String id;
@@ -40,6 +41,9 @@ class ReceiverInfo {
   final int? baud;
   final List<String> capabilities; // CN0, ELEV_AZ, AGC, RAW, NAV_PAGES ...
   final String? detectionLevel; // 'Full' | 'Reduced'
+
+  final Map<String, dynamic> summary;
+  bool get espSummary => connected && protocol == 'ESP32 GNSS summary';
 
   bool get connected => state == 'connected';
 }
@@ -205,11 +209,14 @@ class AndroidGnssSource implements GnssSource {
   }
 
   final dashboard = StreamController<Map<String, dynamic>>.broadcast();
+  Future<List<dynamic>> usbConsoleSnapshot() async =>
+      await _control.invokeListMethod<dynamic>('usbConsoleSnapshot') ?? [];
+
   Future<void> locationSettings() => _control.invokeMethod<void>('locationSettings');
 
   void _onEvent(dynamic raw) {
     final e = raw as Map<dynamic, dynamic>;
-    if (const {'session','fix','integrity','guard','trend','alert','simulation'}.contains(e['type'])) {
+    if (const {'usbLog','session','fix','integrity','guard','trend','alert','simulation'}.contains(e['type'])) {
       dashboard.add(Map<String, dynamic>.from(e));
     }
     final id = (e['receiver'] as String?) ?? 'phone';
@@ -224,6 +231,7 @@ class AndroidGnssSource implements GnssSource {
           protocol: e['protocol'] as String?,
           baud: e['baud'] as int?,
           capabilities: List<String>.from((e['capabilities'] as List?) ?? const []),
+          summary: Map<String, dynamic>.from((e['summary'] as Map?) ?? const {}),
           detectionLevel: e['detectionLevel'] as String?,
         );
         if (!info.connected) receiver(id)._reset();

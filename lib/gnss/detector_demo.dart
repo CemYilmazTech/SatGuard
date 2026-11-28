@@ -1,7 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import 'satguard_design_system.dart';
+import './satguard_design_system.dart';
 
 const _methods = MethodChannel('satguard/self_test');
 

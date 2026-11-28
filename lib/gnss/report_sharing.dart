@@ -44,7 +44,7 @@ class _ReportSharingState extends State<ReportSharing> {
           context: context,
           builder: (context) => AlertDialog(
             title: const Text('Share reception reports?'),
-            content: const Text('While monitoring, SatGuard sends an area-level location, signal quality, receiver type, time and a rotating device ID to the map server. Reports can be queued for up to ten minutes. Turning sharing off clears unsent reports.'),
+            content: const Text('While monitoring, SatGuard sends an approximate location (shifted by 20 to 30 m), signal quality, receiver type, time and a rotating device ID to the map server. Reports can be queued for up to ten minutes. Turning sharing off clears unsent reports.'),
             actions: [
               TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
               FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Enable sharing')),
@@ -73,9 +73,9 @@ class _ReportSharingState extends State<ReportSharing> {
     final lastTime = sent == 0 ? 'No upload yet' : 'Last upload ${TimeOfDay.fromDateTime(DateTime.fromMillisecondsSinceEpoch(sent * 1000)).format(context)}';
     final note = status?['note'] as String? ?? '';
     final detail = error ?? (status == null ? 'Checking settings…' :
-        !configured ? 'Reporting server is not configured for this build.' :
-        !enabled ? 'Off · Reception stays on this phone.' :
-        '${status?["queued"] ?? 0} queued · $lastTime${note.isEmpty ? "" : "\n$note"}');
+    !configured ? 'Reporting server is not configured for this build.' :
+    !enabled ? 'Off · Reception stays on this phone.' :
+    '${status?["queued"] ?? 0} queued · $lastTime${note.isEmpty ? "" : "\n$note"}');
     return SwitchListTile(
       title: const Text('Share reports with the outage map'),
       subtitle: Text(detail),

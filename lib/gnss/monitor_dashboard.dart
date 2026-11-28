@@ -6,10 +6,12 @@ import 'package:url_launcher/url_launcher.dart';
 import 'satguard_design_system.dart';
 
 class PositionMap extends StatefulWidget {
-  const PositionMap({super.key, required this.fix, required this.now, required this.status});
+  const PositionMap({super.key, required this.fix, required this.now, required this.status, this.peerFix, this.externalReceiver = false});
   final Map<String, dynamic>? fix;
   final int now;
   final String status;
+  final bool externalReceiver;
+  final Map<String, dynamic>? peerFix;
   @override
   State<PositionMap> createState() => _PositionMapState();
 }
@@ -24,7 +26,7 @@ class _PositionMapState extends State<PositionMap> {
   @override
   void didUpdateWidget(PositionMap old) {
     super.didUpdateWidget(old);
-    if (ready && tiles && follow && old.fix != widget.fix && point != null) {
+    if (ready && tiles && follow && (old.fix?['lat'] != widget.fix?['lat'] || old.fix?['lon'] != widget.fix?['lon']) && point != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && tiles && ready && follow && point != null) controller.move(point!, controller.camera.zoom);
       });
@@ -36,16 +38,18 @@ class _PositionMapState extends State<PositionMap> {
   @override
   Widget build(BuildContext context) {
     final p = point;
+    final peer = widget.peerFix;
     final age = p == null ? 0 : math.max(0, (widget.now - (widget.fix!['at'] as int)) ~/ 1000);
-    final stale = age >= 10;
+    final stale = p != null && (widget.externalReceiver
+        ? widget.now - (widget.fix!['at'] as int) > 5000 : age >= 10);
     final color = stale ? Colors.grey : SatColors.blueBright;
     final accuracy = widget.fix?['accuracy'] as double?;
     return SatPanel(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      Text(p == null ? 'Phone satellite position' : stale ? 'Last known position' : 'Phone satellite position', style: SatText.title),
+      Text(stale ? 'Last known position' : widget.externalReceiver ? 'USB satellite position' : 'Phone satellite position', style: SatText.title),
       const SizedBox(height: 6),
       Text(widget.status, style: SatText.body),
       const SizedBox(height: 10),
-      if (p == null) const Text('Waiting for a satellite fix. Near a window or outdoors, the phone may have a clearer view of the sky.', style: SatText.muted)
+      if (p == null) Text(widget.externalReceiver ? 'Waiting for a position fix from the USB receiver.' : 'Waiting for a satellite fix. Near a window or outdoors, the phone may have a clearer view of the sky.', style: SatText.muted)
       else ...[
         SelectableText('${p.latitude.toStringAsFixed(5)}°, ${p.longitude.toStringAsFixed(5)}°'),
         Text('${age}s ago · ${accuracy == null ? "Accuracy unavailable" : "Estimated accuracy ±${accuracy.round()} m"}', style: SatText.muted),
@@ -67,11 +71,16 @@ class _PositionMapState extends State<PositionMap> {
               if (accuracy != null && accuracy.isFinite && accuracy > 0) CircleLayer(circles: [
                 CircleMarker(point: p, radius: accuracy, useRadiusInMeter: true, color: color.withValues(alpha: 0.22), borderColor: color, borderStrokeWidth: 1.5)
               ]),
-              MarkerLayer(markers: [Marker(point: p, width: 30, height: 30, child: Icon(Icons.my_location, color: color))]),
+              MarkerLayer(markers: [
+                if (peer != null) Marker(
+                  point: LatLng(peer['lat'] as double, peer['lon'] as double),
+                  width: 40, height: 40, child: const Icon(Icons.smartphone, color: SatColors.amber, size: 36)),
+                Marker(point: p, width: 30, height: 30, child: Icon(Icons.my_location, color: color))]),
               Align(alignment: Alignment.bottomRight, child: Material(color: Colors.black87,
                 child: InkWell(onTap: () => launchUrl(Uri.parse('https://www.openstreetmap.org/copyright')),
                   child: const Padding(padding: EdgeInsets.all(4), child: Text('© OpenStreetMap contributors', style: TextStyle(color: Colors.white,fontSize: 11)))))),
             ]))),
+          if (peer != null) const Text('Phone · amber handset     USB · position marker', style: SatText.muted),
           if (failed) const Text('Some map tiles could not load. Check internet access or use the coordinates above.', style: SatText.muted),
           Wrap(children: [
             TextButton(onPressed: () { if (ready) controller.move(p, 15); setState(() => follow = true); }, child: const Text('Recenter')),
@@ -79,7 +88,7 @@ class _PositionMapState extends State<PositionMap> {
           ]),
         ],
       ],
-      const Text('The phone can combine several constellations for this position. The charts below show Galileo only.', style: SatText.muted),
+      if (!widget.externalReceiver) const Text('The phone can combine several constellations for this position. The charts below show Galileo only.', style: SatText.muted),
     ]));
   }
 }
