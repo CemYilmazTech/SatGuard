@@ -6,7 +6,7 @@
 
 A boat can lose its satellite fix, or keep showing a position that looks plausible even as it drifts off course. SatGuard gives an Android user two ways to investigate those symptoms. It watches for groups of Galileo signals weakening together and checks whether the reported position and time agree with independent references. An optional USB receiver adds a second view of the sky. When users choose to share observations, the website shows where several receivers are experiencing trouble at once.
 
-[Try the demo](#try-the-demo) · [Explore the repository](#repository-guide) · [Follow an observation](#from-receiver-to-map)
+[**Open the live map**](https://cassini.cemyilmaz.tech) · [**Download the Android APK**](apk/SatGuard.apk?raw=true) · [Explore the repository](#repository-guide) · [Follow an observation](#from-receiver-to-map)
 
 ## Repository guide
 
@@ -50,7 +50,13 @@ With sharing enabled, the phone shifts the reported position by roughly 20–30 
 
 ## Try the demo
 
-**Website · no hardware required.** From the repository root, use Node.js 24 or later to start the map.
+**Explore the hosted map.** Open the [SatGuard map](https://cassini.cemyilmaz.tech) and select **Run the test**. A simulated outage builds around the Technical University of Gabrovo, holds and then recedes. Watch the healthy, degraded and lost receiver dots alongside the estimated footprint as the map updates every five seconds.
+
+**Try the app on Android.** On your phone, [download SatGuard.apk](apk/SatGuard.apk?raw=true), open the downloaded file and tap **Install**. If Android asks for permission to install from your browser or file manager, allow it for this installation. Open SatGuard. Grant the requested monitoring permissions and start monitoring. Open **Simulated attacks and false-alarm checks** and compare an interference scenario with a false-alarm scenario. The replay feeds synthetic readings through the same dashboard, alert log and notification path used in live monitoring.
+
+### Run from source
+
+**Website.** From the repository root, start the server with Node.js 24 or later.
 
 ```sh
 cd satguard-map-website
@@ -58,13 +64,13 @@ npm ci
 node server.js
 ```
 
-Open [the local map](http://127.0.0.1:3000) and select **Run the test**. A simulated outage builds around the Technical University of Gabrovo, holds and then recedes. Watch the healthy, degraded and lost receiver dots alongside the estimated footprint as the map updates every five seconds. The street-map demo runs without API credentials. Fetching fresh Sentinel-2 imagery requires `CDSE_CLIENT_ID` and `CDSE_CLIENT_SECRET` in the server environment.
+Open [the local map](http://127.0.0.1:3000). The street-map demo runs without API credentials. Fetching fresh Sentinel-2 imagery requires `CDSE_CLIENT_ID` and `CDSE_CLIENT_SECRET` in the server environment.
 
-**Android · compare two scenarios.** With Flutter, the Android SDK and a connected Android phone, run the following from the repository root.
+**Android.** With Flutter, the Android SDK and a connected Android phone, run these commands from the repository root.
 
 ```sh
 flutter pub get
 flutter run
 ```
 
-Grant the requested monitoring permissions and start monitoring. Open **Simulated attacks and false-alarm checks** and compare an interference scenario with a false-alarm scenario. The replay feeds synthetic readings through the same dashboard, alert log and notification path used in live monitoring. To inspect the detector directly on a computer with a JDK, run `sh validation/run-detection-scenarios.sh`. [Replay controls](lib/gnss/detector_demo.dart) · [Validation scenarios](validation/DetectionScenarios.java)
+To inspect the detector directly on a computer with a JDK, run `sh validation/run-detection-scenarios.sh`. [Replay controls](lib/gnss/detector_demo.dart) · [Validation scenarios](validation/DetectionScenarios.java)
