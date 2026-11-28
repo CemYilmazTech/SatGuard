@@ -134,7 +134,7 @@ internal class UsbReceiverManager(
     private fun requestPermission(device: UsbDevice) {
         // Explicit intent + FLAG_MUTABLE: the system fills in the extras (required on Android 14+).
         val flags = PendingIntent.FLAG_UPDATE_CURRENT or
-            (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
+                (if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0)
         val pi = PendingIntent.getBroadcast(
             context, 0, Intent(ACTION_PERMISSION).setPackage(context.packageName), flags
         )
@@ -177,6 +177,33 @@ internal class UsbReceiverManager(
         private val label = "USB: " + (device.productName ?: "serial device")
         @Volatile var alive = true
 
+        private val rxLine = StringBuilder()
+        private val hexDigits = "0123456789ABCDEF"
+
+        private fun emitRx(fragment: Boolean = false) {
+            if (rxLine.isEmpty()) return
+            val at = System.currentTimeMillis()
+            val prefix = if (fragment) "RX [fragment] " else "RX "
+            val message = prefix + rxLine.toString()
+            rxLine.setLength(0)
+            main.post { onLog(at, message) }
+        }
+
+        // ESP summaries and NMEA use ASCII. Keep partial lines across serial reads
+        // and escape control bytes so malformed input is also visible in the UI.
+        private fun recordRx(bytes: ByteArray, count: Int) {
+            for (i in 0 until count) {
+                val value = bytes[i].toInt() and 0xff
+                when (value) {
+                    10, 13 -> emitRx()
+                    in 32..126 -> rxLine.append(value.toChar())
+                    else -> rxLine.append("\\x")
+                        .append(hexDigits[value ushr 4]).append(hexDigits[value and 15])
+                }
+                if (rxLine.length >= 1024) emitRx(fragment = true)
+            }
+        }
+
         override fun run() {
             try {
                 trace("port.open") { port.open(conn) }
@@ -190,6 +217,7 @@ internal class UsbReceiverManager(
             } catch (e: Exception) {
                 log("USB worker stopped: ${e.javaClass.simpleName}: ${e.message}")
             } finally {
+                emitRx(fragment = true)
                 val portError = alive
                 alive = false
                 try { trace("port.close") { port.close() } } catch (_: Exception) {}
@@ -231,6 +259,7 @@ internal class UsbReceiverManager(
                     } else port.read(buf, 250)
                     val now = SystemClock.elapsedRealtime()
                     if (n > 0) {
+                        recordRx(buf, n)
                         received += n
                         preview = String(buf, 0, n, Charsets.US_ASCII)
                             .map { if (it in ' '..'~') it else ' ' }
@@ -260,6 +289,7 @@ internal class UsbReceiverManager(
                         while (alive) {
                             val size = port.read(buf, 200)
                             val at = SystemClock.elapsedRealtime()
+                            recordRx(buf, size)
                             if (raw) {
                                 if (size > 0) driver.feed(buf, size, at) else driver.idle(at)
                             } else if (size > 0 && summary.feed(buf, size, at)) {
@@ -269,6 +299,7 @@ internal class UsbReceiverManager(
                         return true
                     }
                 }
+                emitRx(fragment = true)
                 log("Probe ended at $baud baud: $received bytes, ${summary.matches} summaries, ${probe.validSentences} NMEA sentences")
             }
             return false
