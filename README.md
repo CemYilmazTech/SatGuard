@@ -74,3 +74,5 @@ flutter run
 ```
 
 To inspect the detector directly on a computer with a JDK, run `sh validation/run-detection-scenarios.sh`. [Replay controls](lib/gnss/detector_demo.dart) · [Validation scenarios](validation/DetectionScenarios.java)
+
+![Gabrovo banner](docs/images/gabrovo_banner.png)
