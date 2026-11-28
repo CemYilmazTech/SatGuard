@@ -138,6 +138,7 @@
 
   // Live devices: one dot per reporting phone at its reported (already shifted) position,
   // same look as the test dots. Hidden while the simulated demo is showing.
+  const deviceRadius = (state) => state === 2 ? 8 : 7;
   const areaDots = L.layerGroup().addTo(map);
   const liveCanvas = L.canvas({ padding: 0.5 });
   async function refreshAreas() {
@@ -154,7 +155,7 @@
       const colors = ['#65B7FF', '#FFB547', '#E13B50'];
       for (const [la, lo, s] of data.devices) {
         L.circleMarker([la, lo], {
-          renderer: liveCanvas, interactive: false, radius: s === 2 ? 3 : 2.5,
+          renderer: liveCanvas, interactive: false, radius: deviceRadius(s),
           weight: 0, fillColor: colors[s], fillOpacity: s === 0 ? 0.65 : 0.9,
         }).addTo(areaDots);
       }
@@ -168,7 +169,7 @@
   const dots = L.layerGroup();
   const canvas = L.canvas({ padding: 0.5 });
   const COLOR = ['#65B7FF', '#FFB547', '#E13B50'];
-  const BLUE_EVERY = Math.max(1, parseInt(params.get('blue'), 10) || 4);
+  const BLUE_EVERY = Math.max(1, parseInt(params.get('blue'), 10) || 1);
   let devicePoll = null;
   let deviceRequest = null;
 
@@ -185,7 +186,7 @@
       data.devices.forEach(([la, lo, s], i) => {
         if (s === 0 && i % BLUE_EVERY !== 0) return;
         L.circleMarker([la, lo], {
-          renderer: canvas, interactive: false, radius: s === 2 ? 3 : 2.5,
+          renderer: canvas, interactive: false, radius: deviceRadius(s),
           weight: 0, fillColor: COLOR[s], fillOpacity: s === 0 ? 0.65 : 0.9,
         }).addTo(dots);
       });

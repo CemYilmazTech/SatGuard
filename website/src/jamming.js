@@ -1,14 +1,14 @@
 // Prototype jamming estimate on SIMULATED devices.
 //  - Every city, Gabrovo included, gets the same treatment: devices scattered around the centre,
-//    ~10% lost and ~6% degraded at random (tunnels, indoors, flat batteries), reshuffled every 30 s.
+//    ~1% lost and ~4% degraded at random (tunnels, indoors, flat batteries), reshuffled every 30 s.
 //  - Nothing is jammed until a test is started. A test switches on a jammer at the Technical
 //    University of Gabrovo: ramp up, hold, ramp down, then off. It is checked every 5 s and summarised.
 // Replace simulateDevices() with real reports later; estimate() stays the same.
 const HOME = { lat: 42.874, lon: 25.334 }; // Gabrovo centre (local coordinate origin)
 export const JAMMER_SOURCE = [42.8755, 25.3164]; // Technical University of Gabrovo
 const N_DEVICES = 6000;
-const LOST_SHARE = 0.1; // baseline everywhere: 10% inaccessible
-const DEGRADED_SHARE = 0.06; // baseline everywhere: 6% degraded
+const LOST_SHARE = 0.01; // simulated baseline: 1% lost
+const DEGRADED_SHARE = 0.04; // simulated baseline: 4% degraded
 const BUCKET_MS = 30_000; // which devices are down changes every 30 s
 const VALLEY_DEG = 80; // long axis of Gabrovo and of the footprint (roughly north-south)
 const R0_KM = 1.6; // base footprint radius at full power
