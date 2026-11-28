@@ -1,17 +1,70 @@
+![SatGuard — Space Data Cybersecurity](docs/images/satguard-banner.png)
+
 # SatGuard
 
-SatGuard
+**Galileo reception monitoring and GNSS outage mapping · CASSINI Hackathon Bulgaria**
 
-## Getting Started
+A boat can lose its satellite fix, or keep showing a position that looks plausible even as it drifts off course. SatGuard gives an Android user two ways to investigate those symptoms. It watches for groups of Galileo signals weakening together and checks whether the reported position and time agree with independent references. An optional USB receiver adds a second view of the sky. When users choose to share observations, the website shows where several receivers are experiencing trouble at once.
 
-This project is a starting point for a Flutter application.
+[Try the demo](#try-the-demo) · [Explore the repository](#repository-guide) · [Follow an observation](#from-receiver-to-map)
 
-A few resources to get you started if this is your first Flutter project:
+## Repository guide
 
-- [Learn Flutter](https://docs.flutter.dev/get-started/learn-flutter)
-- [Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
-- [Flutter learning resources](https://docs.flutter.dev/reference/learning-resources)
+| Component | Where to look | What it does |
+| --- | --- | --- |
+| Android phone app | [Flutter interface](lib/) · [Android receiver service](android/app/src/main/kotlin/com/satguard/app/) · [Java detection and reporting](android/app/src/main/java/com/satguard/app/) | Monitors the handset and an optional USB receiver, shows signal trends and receiver status, and raises local alerts. The live GNSS integration runs on Android. |
+| ESP32 hardware | [GNSS gateway](satguard-gateway-esp32/satguard-gateway/) · [Clock and accelerometer board](satguard-gateway-esp32/satguard-rtc-accelometer/) | The gateway decodes GNSS receiver output. Its USB console feeds the phone, and a separate UART link carries satellite date and time to a second board for a hardware clock check. |
+| Map website | [Browser interface](satguard-map-website/public/) · [Node.js server](satguard-map-website/server.js) · [Reporting, estimation and imagery](satguard-map-website/src/) | Accepts opt-in observations, stores them in SQLite and displays estimated outage areas on a Leaflet map. Street tiles and Copernicus Sentinel-2 imagery provide geographic context. |
 
-For help getting started with Flutter development, view the
-[online documentation](https://docs.flutter.dev/), which offers tutorials,
-samples, guidance on mobile development, and a full API reference.
+## From receiver to map
+
+```mermaid
+flowchart TD
+    GNSS["External GNSS module"] -->|NMEA over UART| ESP["ESP32 gateway"]
+    ESP -->|USB serial summaries| APP["Android monitor"]
+    ESP -->|GNSS date and time over UART| RTC["ESP32 with DS1307 clock"]
+    PHONE["Phone GNSS receiver"] -->|Android GNSS callbacks| APP
+    APP --> ALERT["Local dashboard and alerts"]
+    APP -->|Opt-in HTTPS reports| API["Reporting API and SQLite"]
+    API --> MAP["Browser outage map"]
+```
+
+### 1. Read the receiver
+
+The gateway parses two NMEA sentence types. RMC supplies position, UTC and speed, which the firmware converts to a moving flag. GGA supplies the number of satellites used and HDOP, a measure of satellite geometry. Android recognises the resulting position and quality lines even when a line spans two USB packets. The USB driver also accepts raw NMEA from compatible receivers. A board summary supports fix comparison, while signal-level analysis needs a source that supplies individual satellite measurements. [Gateway parser](satguard-gateway-esp32/satguard-gateway/main/main.c) · [USB reader](android/app/src/main/kotlin/com/satguard/app/UsbReceiverManager.kt) · [Summary decoder](android/app/src/main/java/com/satguard/app/EspSummary.java)
+
+The companion board compares GNSS time with a DS1307 real-time clock set to UTC. When the difference exceeds the configured tolerance, the firmware opens a relay on the UART link. It also reads an ADXL345 accelerometer. This clock check runs on the hardware independently of the Android detector. [Companion board firmware](satguard-gateway-esp32/satguard-rtc-accelometer/main/main.c)
+
+### 2. Explain what changed
+
+| What the phone observes | How SatGuard interprets it |
+| --- | --- |
+| Several Galileo signals weaken or disappear together | For each frequency band, the radio detector builds a baseline from earlier observations of the same satellites. With at least four baseline satellites, at least three and at least half must weaken or disappear to count as degraded reception. A sustained drop accompanied by a receiver-gain drop can trigger a **suspected interference** alert. A blocked sky can also weaken reception. |
+| GNSS position or time disagrees with another source | The navigation check compares a fresh GNSS fix with an Android network-location fix, accounting for their accuracy. When a recent online time reference is available, it also compares satellite time against that reference and its uncertainty. Persistent discrepancies can raise a **possible spoofing** warning. |
+
+Local reception monitoring works offline. The online time check and map reporting need connectivity. Alerts describe observed evidence and uncertainty. Identifying a transmitter or authenticating a navigation message would require additional evidence. [Radio detector](android/app/src/main/java/com/satguard/app/RfGuard.java) · [Navigation checks](android/app/src/main/kotlin/com/satguard/app/NavigationChecks.kt) · [Alert pipeline](android/app/src/main/kotlin/com/satguard/app/DetectorPipeline.kt)
+
+### 3. Find a pattern across receivers
+
+With sharing enabled, the phone shifts the reported position by roughly 20–30 metres, queues observations locally and uploads batches to `POST /v1/events`. The server deduplicates events and combines observations from the same device before estimating affected areas. Its H3 hexagon view requires three distinct devices per cell by default. The estimator uses clusters of lost receivers and the surrounding reception pattern to draw an approximate footprint. A footprint marks the area experiencing disruption. Sentinel-2 imagery helps the viewer see the terrain beneath it. [Mobile reporter](android/app/src/main/java/com/satguard/app/MapReporter.java) · [Reporting API](satguard-map-website/src/reporting.js) · [Footprint estimator](satguard-map-website/src/jamming.js)
+
+## Try the demo
+
+**Website · no hardware required.** From the repository root, use Node.js 24 or later to start the map.
+
+```sh
+cd satguard-map-website
+npm ci
+node server.js
+```
+
+Open [the local map](http://127.0.0.1:3000) and select **Run the test**. A simulated outage builds around the Technical University of Gabrovo, holds and then recedes. Watch the healthy, degraded and lost receiver dots alongside the estimated footprint as the map updates every five seconds. The street-map demo runs without API credentials. Fetching fresh Sentinel-2 imagery requires `CDSE_CLIENT_ID` and `CDSE_CLIENT_SECRET` in the server environment.
+
+**Android · compare two scenarios.** With Flutter, the Android SDK and a connected Android phone, run the following from the repository root.
+
+```sh
+flutter pub get
+flutter run
+```
+
+Grant the requested monitoring permissions and start monitoring. Open **Simulated attacks and false-alarm checks** and compare an interference scenario with a false-alarm scenario. The replay feeds synthetic readings through the same dashboard, alert log and notification path used in live monitoring. To inspect the detector directly on a computer with a JDK, run `sh validation/run-detection-scenarios.sh`. [Replay controls](lib/gnss/detector_demo.dart) · [Validation scenarios](validation/DetectionScenarios.java)
