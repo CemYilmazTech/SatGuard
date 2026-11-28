@@ -4,7 +4,9 @@ import android.location.GnssStatus
 
 internal class DetectorPipeline(
     private val emit: (ReceiverState, Map<String, Any?>) -> Unit,
-    private val notifyAlert: (String, String) -> Unit
+    private val notifyAlert: (String, String) -> Unit,
+    /** Optional map reporting: receiver id, time, tracked, used, mean C/N0, gain present, degraded. */
+    private val report: ((String, Long, Int, Int?, Double?, Boolean, Boolean) -> Unit)? = null
 ) {
     fun assess(rx: ReceiverState, source: String, now: Long, sky: Sky, used: Int? = null) {
         if (now - rx.lastTrend >= 900) {
@@ -33,6 +35,15 @@ internal class DetectorPipeline(
         }
         emit(rx, mapOf("type" to "guard", "summary" to summary,
             "rf" to (now - rx.gainAt <= 2000 && rx.gains.keys.any { it.constellation == GnssStatus.CONSTELLATION_GALILEO && it in sky })))
+        if (report != null) {
+            val galileoSky = sky.filterKeys { it.constellation == GnssStatus.CONSTELLATION_GALILEO }
+            val strengths = galileoSky.values.flatMap { it.values }
+            val hasGain = now - rx.gainAt <= 2000 &&
+                rx.gains.keys.any { it.constellation == GnssStatus.CONSTELLATION_GALILEO && it in sky }
+            val degraded = galileoResults.values.any { it.state == "Reception degraded" || it.incidentActive }
+            report.invoke(rx.id, now, galileoSky.values.flatMap { it.keys }.distinct().size, used,
+                if (strengths.isEmpty()) null else strengths.average(), hasGain, degraded)
+        }
         if (newEvents.isNotEmpty() && !rx.incidentOpen) {
             rx.incidentSource = source
             val message = newEvents.entries.joinToString { (band, r) ->

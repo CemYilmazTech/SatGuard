@@ -46,12 +46,16 @@ class GnssMonitorService : Service() {
         const val NOTIF_STATUS = 1
 
         // Accessed only on the Android main looper by the service and Flutter bridge.
+        private val usbLog = java.util.ArrayDeque<Map<String, Any?>>()
         private val recent = java.util.ArrayDeque<Map<String, Any?>>()
         private val alerts = java.util.ArrayDeque<Map<String, Any?>>()
         private val latest = mutableMapOf<String, Map<String, Any?>>()
+        fun usbConsoleSnapshot(): List<Map<String, Any?>> = usbLog.toList()
+
         fun attach(target: EventChannel.EventSink?) {
             sink = target
             target?.success(mapOf("type" to "session", "now" to SystemClock.elapsedRealtime()))
+            usbLog.forEach { target?.success(it) }
             usbInfo?.let { target?.success(it) }
             recent.forEach { target?.success(it) }
             latest.values.forEach { target?.success(it) }
@@ -69,7 +73,9 @@ class GnssMonitorService : Service() {
 
     private val main = Handler(Looper.getMainLooper())
     private val checks = NavigationChecks()
-    private val pipeline = DetectorPipeline(this::emit, this::notifyAlert)
+    private val pipeline = DetectorPipeline(this::emit, this::notifyAlert, report = { rx, now, tracked, used, cn0, gain, degraded ->
+        MapReporter.get(this).observation(rx, now, tracked, used, cn0, gain, degraded)
+    })
 
     // Simulation: the same detectors, alert events and real notifications, fed by ReceiverReplay
     // readings while the phone's live callbacks are paused. Alerts are labelled "(Simulation)".
@@ -98,9 +104,14 @@ class GnssMonitorService : Service() {
     private val receivers = listOf(phone, usbRx)
     private var usb: UsbReceiverManager? = null
 
+    private var comparison = FixComparison()
+    private var espSample: Map<String, Any>? = null
+    private var comparisonAlert = false
+
     private val watchdog = object : Runnable {
         override fun run() {
             val now = SystemClock.elapsedRealtime()
+            updateComparison(now)
             for (rx in receivers) {
                 if (rx === phone && simulating) continue
                 if (rx.active && (rx.lastObservation < 0 || now - rx.lastObservation > 5000))
@@ -118,10 +129,15 @@ class GnssMonitorService : Service() {
             if (simulating) return
             val now = SystemClock.elapsedRealtime()
             checks.location(location, now)
-            if (location.provider == LocationManager.GPS_PROVIDER && location.latitude.isFinite() && location.longitude.isFinite())
+            MapReporter.get(this@GnssMonitorService).location(location)
+            if (location.provider == LocationManager.GPS_PROVIDER && location.latitude.isFinite() && location.longitude.isFinite()) {
+                comparison.phone(location.elapsedRealtimeNanos / 1000000, location.latitude, location.longitude,
+                    if (location.hasAccuracy()) location.accuracy.toDouble() else null)
+                updateComparison(now)
                 emit(phone, mapOf("type" to "fix", "at" to location.elapsedRealtimeNanos / 1000000,
                     "lat" to location.latitude, "lon" to location.longitude,
                     "accuracy" to if (location.hasAccuracy()) location.accuracy.toDouble() else null))
+            }
             pipeline.updateIntegrity(phone, checks, now)
         }
         override fun onProviderEnabled(provider: String) = Unit
@@ -183,6 +199,7 @@ class GnssMonitorService : Service() {
             return START_NOT_STICKY
         }
         startUsb()
+        MapReporter.get(this).monitoring(true)
         running = true
         return START_STICKY
     }
@@ -198,6 +215,7 @@ class GnssMonitorService : Service() {
         usb = null
         usbInfo = null
         unregister()
+        MapReporter.get(this).monitoring(false)
         running = false
         super.onDestroy()
     }
@@ -339,10 +357,46 @@ class GnssMonitorService : Service() {
 
     private fun startUsb() {
         if (usb != null) return
-        usb = UsbReceiverManager(this, main, this::onUsbInfo, this::onUsbFrame).also { it.start() }
+        usb = UsbReceiverManager(this, main, this::onUsbLog, this::onUsbInfo, this::onUsbSummary, this::onUsbFrame).also { it.start() }
+    }
+
+    private fun onUsbLog(at: Long, message: String) {
+        val event = mapOf("type" to "usbLog", "receiver" to "usb", "timeMs" to at, "message" to message)
+        usbLog.addLast(event)
+        if (usbLog.size > 100) usbLog.removeFirst()
+        emit(usbRx, event)
+    }
+
+    private fun onUsbSummary(sample: Map<String, Any>) {
+        espSample = sample
+        updateComparison(SystemClock.elapsedRealtime())
+    }
+
+    private fun updateComparison(now: Long) {
+        val info = usbInfo ?: return
+        val sample = espSample ?: return
+        val check: Map<String, Any?> = if (simulating) mapOf("state" to "Paused during simulation")
+                    else comparison.evaluate(now, sample)
+        val summary = sample + ("comparison" to check)
+        if (info["summary"] == summary) return
+        val disagreement = check["state"] == "Position disagreement"
+        if (disagreement && !comparisonAlert) {
+            val title = "Phone and USB positions disagree"
+            val message = "Three fresh fix pairs exceeded 50 m. Latest separation: %.0f m.".format(check["meters"])
+            emit(usbRx, mapOf("type" to "alert", "alertType" to "receiverDisagreement",
+                "title" to title, "message" to message, "at" to now, "timeMs" to System.currentTimeMillis()))
+            notifyAlert(title, message)
+        }
+        comparisonAlert = disagreement
+        val event = info + ("summary" to summary)
+        usbInfo = event
+        emit(usbRx, event)
     }
 
     private fun onUsbInfo(info: ReceiverInfo) {
+        espSample = if (info.state == "connected" && info.protocol == EspSummary.NAME) emptyMap() else null
+        comparison.resetUsb()
+        comparisonAlert = false
         if (info.state == "connected") {
             recent.removeAll { it["receiver"] == usbRx.id }
             latest.remove(usbRx.id + "guard")
@@ -350,6 +404,7 @@ class GnssMonitorService : Service() {
             elevateForUsb()
         }
         usbRx.active = info.state == "connected"
+        if (info.state != "connected") MapReporter.get(this).forget(usbRx.id)
         val event = mapOf<String, Any?>(
             "type" to "receiverInfo",
             "receiver" to usbRx.id,
@@ -362,6 +417,7 @@ class GnssMonitorService : Service() {
         )
         usbInfo = event
         emit(usbRx, event)
+        updateComparison(SystemClock.elapsedRealtime())
     }
 
     /** Android 14+ wants the connectedDevice type once a USB device is in use (declared in the manifest). */
@@ -428,7 +484,9 @@ class GnssMonitorService : Service() {
         play = playback
         playBase = now
         playSecond = 0
+        comparison = FixComparison()
         simulating = true
+        updateComparison(SystemClock.elapsedRealtime())
         emit(phone, mapOf(
             "type" to "simulation", "state" to "running", "id" to id,
             "title" to playback.case.title, "signal" to playback.case.signal,

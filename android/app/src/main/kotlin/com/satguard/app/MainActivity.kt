@@ -46,6 +46,7 @@ class MainActivity : FlutterActivity() {
                     stopService(Intent(this, GnssMonitorService::class.java))
                     result.success(null)
                 }
+                "usbConsoleSnapshot" -> result.success(GnssMonitorService.usbConsoleSnapshot())
                 "isRunning" -> result.success(GnssMonitorService.running)
                 "simulate" -> {
                     val id = call.argument<String>("id")
@@ -65,6 +66,22 @@ class MainActivity : FlutterActivity() {
                 "stopSimulation" -> {
                     GnssMonitorService.instance?.stopSimulation()
                     result.success(null)
+                }
+                // Sharing reception reports with the outage map (see report_sharing.dart).
+                "sharingStatus" -> result.success(MapReporter.get(this).status())
+                "setSharing" -> {
+                    val on = call.arguments as? Boolean
+                    if (on == null) {
+                        result.error("args", "Missing on/off flag", null)
+                    } else {
+                        val reporter = MapReporter.get(this)
+                        try {
+                            reporter.setEnabled(on)
+                            result.success(reporter.status())
+                        } catch (e: IllegalStateException) {
+                            result.error("not_configured", e.message, null)
+                        }
+                    }
                 }
                 else -> result.notImplemented()
             }

@@ -6,7 +6,8 @@ import android.location.Location;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
-import org.elasticsearch.h3.H3;
+import android.util.Log;
+import com.uber.h3core.H3Core;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -16,6 +17,7 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Map;
@@ -38,6 +40,7 @@ public final class MapReporter {
     }
     private static final class Fix {
         String cell, source;
+        double lat, lon;
         long elapsed;
         float accuracy;
     }
@@ -46,6 +49,7 @@ public final class MapReporter {
     private final ExecutorService io = Executors.newSingleThreadExecutor();
     private final Map<String,Reception> receivers = new HashMap<>();
     private final ArrayList<JSONObject> queue = new ArrayList<>();
+    private H3Core h3;
     private URL endpoint;
     private String key, note = "";
     private Fix gps, network;
@@ -53,11 +57,24 @@ public final class MapReporter {
     private volatile long generation;
     private volatile HttpsURLConnection pending;
     private long retryAt, delay = 3000;
+    // Privacy: reported positions are shifted by a random 20-30 m in a random direction.
+    // The same shift is kept for 20 minutes, then a new one is drawn. Memory only, so a restart also redraws it.
+    private static final double OFFSET_MIN_M = 20, OFFSET_MAX_M = 30;
+    private static final long OFFSET_LIFETIME_MS = 20 * 60 * 1000L;
+    private final SecureRandom random = new SecureRandom();
+    private double offsetNorthM, offsetEastM;
+    private long offsetSince = -1;
     private static long utc() { return System.currentTimeMillis()/1000; }
     private static String uuid() { return UUID.randomUUID().toString(); }
 
     private MapReporter(Context context) {
         prefs = context.getSharedPreferences("satguard_reporting_v1", Context.MODE_PRIVATE);
+        try {
+            h3 = H3Core.newSystemInstance(); // Android: native lib comes from the h3-android AAR
+        } catch (Throwable t) {
+            h3 = null; // native library failed to load; location() ignores fixes
+            Log.e("MapReporter", "H3 failed to load", t);
+        }
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(
                 context.getAssets().open("satguard_reporting.json"), StandardCharsets.UTF_8))) {
             StringBuilder data = new StringBuilder();
@@ -117,7 +134,7 @@ public final class MapReporter {
         new Thread(conn::disconnect,"satguard-cancel-upload").start();
     }
     public void location(Location location) {
-        if (!ready() || location.isFromMockProvider() || !location.hasAccuracy() ||
+        if (!ready() || h3 == null || location.isFromMockProvider() || !location.hasAccuracy() ||
                 !Float.isFinite(location.getAccuracy()) || location.getAccuracy() <= 0 ||
                 location.getAccuracy() > 200 || !Double.isFinite(location.getLatitude()) ||
                 !Double.isFinite(location.getLongitude())) return;
@@ -125,10 +142,26 @@ public final class MapReporter {
         fix.elapsed = location.getElapsedRealtimeNanos()/1000000;
         long age = SystemClock.elapsedRealtime() - fix.elapsed;
         if (age < 0 || age > 600000) return;
-        fix.cell = H3.geoToH3Address(location.getLatitude(),location.getLongitude(),8);
-        fix.accuracy = location.getAccuracy();
+        refreshOffset(SystemClock.elapsedRealtime());
+        double lat = Math.max(-90, Math.min(90, location.getLatitude() + offsetNorthM / 111320.0));
+        double lon = location.getLongitude() + offsetEastM /
+                (111320.0 * Math.max(0.01, Math.cos(Math.toRadians(location.getLatitude()))));
+        if (lon > 180) lon -= 360; else if (lon < -180) lon += 360;
+        fix.cell = h3.latLngToCellAddress(lat, lon, 8);
+        fix.lat = Math.round(lat * 1e5) / 1e5; // already includes the 20-30 m shift
+        fix.lon = Math.round(lon * 1e5) / 1e5;
+        // The shifted position is less certain by up to the offset, so report that honestly.
+        fix.accuracy = (float) Math.hypot(location.getAccuracy(), OFFSET_MAX_M);
         if ("gps".equals(location.getProvider())) { fix.source="gnss"; gps=fix; }
         if ("network".equals(location.getProvider())) { fix.source="network"; network=fix; }
+    }
+    private void refreshOffset(long nowMs) {
+        if (offsetSince >= 0 && nowMs >= offsetSince && nowMs - offsetSince < OFFSET_LIFETIME_MS) return;
+        double distance = OFFSET_MIN_M + (OFFSET_MAX_M - OFFSET_MIN_M) * random.nextDouble();
+        double angle = 2 * Math.PI * random.nextDouble();
+        offsetNorthM = distance * Math.cos(angle);
+        offsetEastM = distance * Math.sin(angle);
+        offsetSince = nowMs;
     }
     private Fix fixAt(long now) {
         if (gps != null && now >= gps.elapsed && now-gps.elapsed <= 10000) return gps;
@@ -166,7 +199,7 @@ public final class MapReporter {
             prefs.edit().putString("device",device).putLong("created",utc()).apply();
         }
         try {
-            JSONObject pos = new JSONObject().put("cell",fix.cell).put("ageS",age)
+            JSONObject pos = new JSONObject().put("cell",fix.cell).put("lat",fix.lat).put("lon",fix.lon).put("ageS",age)
                     .put("accM",(double)fix.accuracy)
                     .put("src","gnss".equals(fix.source) && age > 10 ? "lastFix" : fix.source);
             JSONObject quality = new JSONObject().put("tracked",tracked).put("agcPresent",hasGain);
@@ -238,7 +271,7 @@ public final class MapReporter {
                     tick();
                 } else {
                     note=status==401 ? "API key rejected. Check deployment settings." :
-                        status==0 ? "Server unreachable. Retrying." : "Upload failed (HTTP "+status+"). Retrying.";
+                            status==0 ? "Server unreachable. Retrying." : "Upload failed (HTTP "+status+"). Retrying.";
                     retryAt=SystemClock.elapsedRealtime()+delay; delay=Math.min(60000,delay*2);
                 }
             });
