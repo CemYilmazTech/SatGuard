@@ -19,14 +19,21 @@ A boat can lose its satellite fix, or keep showing a position that looks plausib
 ## From receiver to map
 
 ```mermaid
-flowchart TD
-    GNSS["External GNSS module"] -->|NMEA over UART| ESP["ESP32 gateway"]
-    ESP -->|USB serial summaries| APP["Android monitor"]
-    ESP -->|GNSS date and time over UART| RTC["ESP32 with DS1307 clock"]
-    PHONE["Phone GNSS receiver"] -->|Android GNSS callbacks| APP
-    APP --> ALERT["Local dashboard and alerts"]
-    APP -->|Opt-in HTTPS reports| API["Reporting API and SQLite"]
-    API --> MAP["Browser outage map"]
+block-beta
+    columns 3
+    SW["Software"] space HW["Hardware"]
+    PHONE["Phone GNSS receiver"] space GNSS["External GNSS receiver"]
+    blockArrowA<["Android callbacks"]>(down) space blockArrowB<["NMEA over UART"]>(down)
+    APP["Android app · dashboard and alerts"] USB<["USB serial summaries"]>(left) GW["ESP32 gateway"]
+    blockArrowC<["Opt-in HTTPS reports"]>(down) space blockArrowD<["GNSS date and time over UART"]>(down)
+    API["Reporting API and SQLite"] space RELAY["Relay on the serial link"]
+    blockArrowE<["Outage estimates"]>(down) space blockArrowF<["Switched UART"]>(down)
+    MAP["Browser outage map"] space MCU["Embedded ESP32 · reads sensors and controls relay"]
+    space:2 blockArrowG<["Clock via I²C · acceleration via SPI"]>(up)
+    space:2 SENS["DS1307 clock and ADXL345 accelerometer"]
+    space:2 EXT["Sketch options · Modbus RTU link and gyroscope"]
+    classDef heading fill:#143452,stroke:#143452,color:#ffffff,font-weight:bold
+    class SW,HW heading
 ```
 
 ### 1. Read the receiver
