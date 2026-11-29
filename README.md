@@ -31,6 +31,8 @@ flowchart TD
 
 ### 1. Read the receiver
 
+![Hardware](docs/images/hardware.png)
+
 The gateway parses two NMEA sentence types. RMC supplies position, UTC and speed, which the firmware converts to a moving flag. GGA supplies the number of satellites used and HDOP, a measure of satellite geometry. Android recognises the resulting position and quality lines even when a line spans two USB packets. The USB driver also accepts raw NMEA from compatible receivers. A board summary supports fix comparison, while signal-level analysis needs a source that supplies individual satellite measurements. [Gateway parser](satguard-gateway-esp32/satguard-gateway/main/main.c) · [USB reader](android/app/src/main/kotlin/com/satguard/app/UsbReceiverManager.kt) · [Summary decoder](android/app/src/main/java/com/satguard/app/EspSummary.java)
 
 The companion board compares GNSS time with a DS1307 real-time clock set to UTC. When the difference exceeds the configured tolerance, the firmware opens a relay on the UART link. It also reads an ADXL345 accelerometer. This clock check runs on the hardware independently of the Android detector. [Companion board firmware](satguard-gateway-esp32/satguard-rtc-accelometer/main/main.c)
