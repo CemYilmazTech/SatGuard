@@ -18,11 +18,18 @@ A boat can lose its satellite fix, or keep showing a position that looks plausib
 
 ## From receiver to map
 
-![High_Level_Schema](docs/images/high-level-schema.png)
+```mermaid
+flowchart TD
+    GNSS["External GNSS module"] -->|NMEA over UART| ESP["ESP32 gateway"]
+    ESP -->|USB serial summaries| APP["Android monitor"]
+    ESP -->|GNSS date and time over UART| RTC["ESP32 with DS1307 clock"]
+    PHONE["Phone GNSS receiver"] -->|Android GNSS callbacks| APP
+    APP --> ALERT["Local dashboard and alerts"]
+    APP -->|Opt-in HTTPS reports| API["Reporting API and SQLite"]
+    API --> MAP["Browser outage map"]
+```
 
 ### 1. Read the receiver
-
-![Hardware](docs/images/hardware.png)
 
 The gateway parses two NMEA sentence types. RMC supplies position, UTC and speed, which the firmware converts to a moving flag. GGA supplies the number of satellites used and HDOP, a measure of satellite geometry. Android recognises the resulting position and quality lines even when a line spans two USB packets. The USB driver also accepts raw NMEA from compatible receivers. A board summary supports fix comparison, while signal-level analysis needs a source that supplies individual satellite measurements. [Gateway parser](satguard-gateway-esp32/satguard-gateway/main/main.c) · [USB reader](android/app/src/main/kotlin/com/satguard/app/UsbReceiverManager.kt) · [Summary decoder](android/app/src/main/java/com/satguard/app/EspSummary.java)
 
@@ -46,6 +53,8 @@ With sharing enabled, the phone shifts the reported position by roughly 20–30 
 **Explore the hosted map.** Open the [SatGuard map](https://cassini.cemyilmaz.tech) and select **Run the test**. A simulated outage builds around the Technical University of Gabrovo, holds and then recedes. Watch the healthy, degraded and lost receiver dots alongside the estimated footprint as the map updates every five seconds.
 
 **Try the app on Android.** On your phone, [download SatGuard.apk](apk/SatGuard.apk?raw=true), open the downloaded file and tap **Install**. If Android asks for permission to install from your browser or file manager, allow it for this installation. Open SatGuard. Grant the requested monitoring permissions and start monitoring. Open **Simulated attacks and false-alarm checks** and compare an interference scenario with a false-alarm scenario. The replay feeds synthetic readings through the same dashboard, alert log and notification path used in live monitoring.
+
+[Browse the demos folder](./demos/).
 
 ### Run from source
 
